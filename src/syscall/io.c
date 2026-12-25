@@ -478,6 +478,172 @@ static int iov_advance(struct iovec *iov, int iovcnt, size_t moved)
 }
 
 
+/* Thread-local anonymous bounce buffer for regular-file I/O. Staging reads and
+ * writes here keeps guest slab (g->host_base) and file-overlay page faults out
+ * of APFS copyin/copyout without per-call malloc or stack-probe overhead.
+ */
+#define IO_BOUNCE_BYTES (64U * 1024U)
+static _Thread_local uint8_t io_bounce_buf[IO_BOUNCE_BYTES];
+
+static bool io_bounce_memcpy(void *dst, const void *src, size_t len)
+{
+    bool faulted;
+    HOST_SIGBUS_GUARD(faulted, memcpy(dst, src, len));
+    return !faulted;
+}
+
+/* Copy up to @limit bytes between @iov (starting at *@idx / *@seg_off) and
+ * io_bounce_buf. Sets *@moved to the bytes copied before returning true, or
+ * false if a guest page took SIGBUS.
+ */
+static bool io_bounce_copy_iov(const struct iovec *iov,
+                               int iovcnt,
+                               int *idx,
+                               size_t *seg_off,
+                               size_t limit,
+                               bool is_read,
+                               size_t *moved)
+{
+    size_t pos = 0;
+    while (*idx < iovcnt && pos < limit) {
+        size_t avail = iov[*idx].iov_len - *seg_off;
+        if (avail == 0) {
+            (*idx)++;
+            *seg_off = 0;
+            continue;
+        }
+        size_t take = limit - pos;
+        if (take > avail)
+            take = avail;
+        uint8_t *guest = (uint8_t *) iov[*idx].iov_base + *seg_off;
+        bool ok = is_read ? io_bounce_memcpy(guest, io_bounce_buf + pos, take)
+                          : io_bounce_memcpy(io_bounce_buf + pos, guest, take);
+        if (!ok) {
+            *moved = pos;
+            return false;
+        }
+        pos += take;
+        *seg_off += take;
+        if (*seg_off == iov[*idx].iov_len) {
+            (*idx)++;
+            *seg_off = 0;
+        }
+    }
+    *moved = pos;
+    return true;
+}
+
+static ssize_t io_bounce_iov(int host_fd,
+                             const struct iovec *iov,
+                             int iovcnt,
+                             off_t offset,
+                             bool positional,
+                             bool is_read)
+{
+    uint64_t want = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if (!iov_total_add(want, iov[i].iov_len, &want)) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    if (want == 0) {
+        if (positional)
+            return is_read ? preadv(host_fd, iov, iovcnt, offset)
+                           : pwritev(host_fd, iov, iovcnt, offset);
+        return is_read ? readv(host_fd, iov, iovcnt)
+                       : writev(host_fd, iov, iovcnt);
+    }
+    if (positional && offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    size_t total = 0;
+    int idx = 0;
+    size_t seg_off = 0;
+    while (total < want) {
+        size_t chunk;
+        int next_idx = idx;
+        size_t next_off = seg_off;
+        if (!is_read) {
+            if (!io_bounce_copy_iov(iov, iovcnt, &next_idx, &next_off,
+                                    IO_BOUNCE_BYTES, false, &chunk)) {
+                if (total > 0)
+                    return (ssize_t) total;
+                errno = EFAULT;
+                return -1;
+            }
+        } else {
+            size_t left = (size_t) (want - total);
+            chunk = left < IO_BOUNCE_BYTES ? left : IO_BOUNCE_BYTES;
+        }
+
+        off_t cur_off = 0;
+        if (positional) {
+            if ((uint64_t) total > (uint64_t) (INT64_MAX - offset)) {
+                if (total > 0)
+                    return (ssize_t) total;
+                errno = EINVAL;
+                return -1;
+            }
+            cur_off = offset + (off_t) total;
+        }
+
+        ssize_t n;
+        if (is_read)
+            n = positional ? pread(host_fd, io_bounce_buf, chunk, cur_off)
+                           : read(host_fd, io_bounce_buf, chunk);
+        else
+            n = positional ? pwrite(host_fd, io_bounce_buf, chunk, cur_off)
+                           : write(host_fd, io_bounce_buf, chunk);
+        if (n < 0)
+            return total > 0 ? (ssize_t) total : -1;
+        if (n == 0)
+            break;
+
+        size_t done = (size_t) n;
+        if (is_read) {
+            size_t copied = 0;
+            if (!io_bounce_copy_iov(iov, iovcnt, &idx, &seg_off, done, true,
+                                    &copied)) {
+                if (total + copied > 0)
+                    return (ssize_t) (total + copied);
+                errno = EFAULT;
+                return -1;
+            }
+        } else if (done == chunk) {
+            idx = next_idx;
+            seg_off = next_off;
+        }
+
+        total += done;
+        if (done < chunk)
+            break;
+    }
+    return (ssize_t) total;
+}
+
+ssize_t io_bounce_read(int host_fd,
+                       void *dst,
+                       size_t count,
+                       off_t offset,
+                       bool positional)
+{
+    struct iovec iov = {.iov_base = dst, .iov_len = count};
+    return io_bounce_iov(host_fd, &iov, 1, offset, positional, true);
+}
+
+ssize_t io_bounce_write(int host_fd,
+                        const void *src,
+                        size_t count,
+                        off_t offset,
+                        bool positional)
+{
+    struct iovec iov = {.iov_base = (void *) (uintptr_t) src, .iov_len = count};
+    return io_bounce_iov(host_fd, &iov, 1, offset, positional, false);
+}
+
 int64_t io_xfer(int fd,
                 int host_fd,
                 short events,
@@ -491,10 +657,15 @@ int64_t io_xfer(int fd,
     bool is_socket = st.type == FD_SOCKET;
 
     /* Nothing that can block: a regular file, a directory, or a closed slot on
-     * its way to EBADF. One host call, nothing asked before it.
+     * its way to EBADF. One host call, nothing asked before it. Regular files
+     * stage through anonymous memory to keep APFS page faults out of copyin and
+     * copyout.
      */
     if (st.type == FD_CLOSED || !st.can_block) {
-        *out = io_xfer_once(host_fd, is_socket, is_read, iov, iovcnt);
+        if (st.type != FD_CLOSED && !is_socket)
+            *out = io_bounce_iov(host_fd, iov, iovcnt, 0, false, is_read);
+        else
+            *out = io_xfer_once(host_fd, is_socket, is_read, iov, iovcnt);
         return 0;
     }
 
@@ -1866,7 +2037,7 @@ int64_t sys_pread64(guest_t *g,
         return intercepted;
     }
 
-    ssize_t ret = pread(host_ref.fd, buf, count, offset);
+    ssize_t ret = io_bounce_read(host_ref.fd, buf, count, offset, true);
     host_fd_ref_close(&host_ref);
     return ret < 0 ? linux_errno() : ret;
 }
@@ -1913,9 +2084,9 @@ static ssize_t io_pwritev_at(int host_fd,
                              bool appends)
 {
     if (!appends)
-        return pwritev(host_fd, iov, iovcnt, pos);
+        return io_bounce_iov(host_fd, iov, iovcnt, (off_t) pos, true, false);
     off_t saved = lseek(host_fd, 0, SEEK_CUR);
-    ssize_t ret = writev(host_fd, iov, iovcnt);
+    ssize_t ret = io_bounce_iov(host_fd, iov, iovcnt, 0, false, false);
     int saved_errno = errno;
     if (saved >= 0)
         (void) lseek(host_fd, saved, SEEK_SET);
@@ -2550,7 +2721,8 @@ int64_t sys_preadv(guest_t *g,
         return intercepted;
     }
 
-    ssize_t ret = preadv(host_ref.fd, host_iov.iov, iovcnt, offset);
+    ssize_t ret =
+        io_bounce_iov(host_ref.fd, host_iov.iov, iovcnt, offset, true, true);
     int64_t result = ret < 0 ? linux_errno() : ret;
     host_iov_free(&host_iov);
     host_fd_ref_close(&host_ref);
@@ -2662,11 +2834,13 @@ static int64_t sys_pwritev_append(guest_t *g,
             return err;
         }
         if (!update_file_offset)
-            ret = pwritev(host_ref.fd, host_iov.iov, iovcnt, st.st_size);
+            ret = io_bounce_iov(host_ref.fd, host_iov.iov, iovcnt, st.st_size,
+                                true, false);
         else if (lseek(host_ref.fd, 0, SEEK_END) < 0)
             ret = -1;
         else
-            ret = writev(host_ref.fd, host_iov.iov, iovcnt);
+            ret = io_bounce_iov(host_ref.fd, host_iov.iov, iovcnt, 0, false,
+                                false);
     }
 
     int64_t result = io_write_result(ret);

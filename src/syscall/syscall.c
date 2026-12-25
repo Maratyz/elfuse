@@ -2723,8 +2723,12 @@ static bool syscall_fast_rw(guest_t *g,
             return false;
         }
     } else {
-        ret = (nr == SYS_read) ? read(host_ref.fd, buf, count)
-                               : write(host_ref.fd, buf, count);
+        /* Regular files stage through anonymous memory so a guest slab or
+         * file-overlay page fault cannot nest inside APFS copyin/copyout.
+         */
+        ret = (nr == SYS_read)
+                  ? io_bounce_read(host_ref.fd, buf, count, 0, false)
+                  : io_bounce_write(host_ref.fd, buf, count, 0, false);
     }
     if (ret >= 0) {
         host_fd_ref_close(&host_ref);

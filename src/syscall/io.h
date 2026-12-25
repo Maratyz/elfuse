@@ -145,6 +145,21 @@ int64_t io_xfer(int fd,
  * classifies in one window, so there is no caller that would want NULL.
  */
 
+/* Host regular-file transfer helpers staged through anonymous memory so a guest
+ * slab or file-backed mmap page fault never nests inside an APFS vnode lock
+ * held by copyin/copyout. When @positional is false, @offset is ignored.
+ */
+ssize_t io_bounce_read(int host_fd,
+                       void *dst,
+                       size_t count,
+                       off_t offset,
+                       bool positional);
+ssize_t io_bounce_write(int host_fd,
+                        const void *src,
+                        size_t count,
+                        off_t offset,
+                        bool positional);
+
 /* Backoff bounds for io_retry_backoff. These replace a blocking host call that
  * returned the instant the resource freed, so the ceiling is the added latency
  * a guest pays after the holder releases: 2 ms costs at most 500 wakeups/s on a
