@@ -3961,8 +3961,54 @@ int guest_materialize_lazy(guest_t *g, uint64_t fault_offset)
     uint64_t materialize_end =
         (block_end < region->end) ? block_end : region->end;
     bool partial_block = region->start > block_start || region->end < block_end;
+    uint64_t fault_page = fault_offset & ~(PAGE_SIZE - 1);
     uint64_t *l2_entry = find_l2_entry(g, block_start);
-    int had_mapping = l2_entry && (*l2_entry & PT_VALID);
+    uint64_t l2e = l2_entry ? pte_load_acquire(l2_entry) : 0;
+    int had_mapping = (l2e & PT_VALID) != 0;
+
+    /* If another vCPU already materialized the faulting page (concurrent lazy
+     * fault on the same MAP_NORESERVE block, or a stale negative TLB entry on
+     * this vCPU), do not re-zero live guest memory. Just flush the faulting
+     * page's TLB entry and let the guest retry.
+     */
+    if (had_mapping && !(l2e & PT_TABLE)) {
+        tlbi_request_range(g->ipa_base + fault_page,
+                           g->ipa_base + fault_page + PAGE_SIZE);
+        return 0;
+    }
+
+    const uint64_t *existing_l3 = NULL;
+    if (had_mapping && (l2e & PT_TABLE)) {
+        uint64_t l3_off;
+        if (gva_pt_table_offset(l2e, g->ipa_base, g->guest_size, &l3_off)) {
+            existing_l3 = pt_at(g, l3_off);
+            unsigned fault_l3_idx = (unsigned) ((fault_page / PAGE_SIZE) % 512);
+            if (pte_load_acquire(&existing_l3[fault_l3_idx]) & PT_VALID) {
+                tlbi_request_range(g->ipa_base + fault_page,
+                                   g->ipa_base + fault_page + PAGE_SIZE);
+                return 0;
+            }
+        }
+    }
+
+    /* Zero newly materialized pages BEFORE publishing valid PTEs so sibling
+     * vCPUs can never observe a valid mapping while memset is still clearing
+     * it, and skip any L3 page that is already valid so live data is never
+     * clobbered.
+     */
+    if (materialize_end > materialize_start) {
+        if (!had_mapping) {
+            memset((uint8_t *) g->host_base + materialize_start, 0,
+                   materialize_end - materialize_start);
+        } else if (existing_l3) {
+            for (uint64_t p = materialize_start; p < materialize_end;
+                 p += PAGE_SIZE) {
+                unsigned idx = (unsigned) ((p / PAGE_SIZE) % 512);
+                if (!(pte_load_acquire(&existing_l3[idx]) & PT_VALID))
+                    memset((uint8_t *) g->host_base + p, 0, PAGE_SIZE);
+            }
+        }
+    }
 
     /* Convert prot flags to page table perms */
     int perms = 0;
@@ -4005,13 +4051,6 @@ int guest_materialize_lazy(guest_t *g, uint64_t fault_offset)
     }
 
     guest_update_perms(g, materialize_start, materialize_end, perms);
-
-    /* Zero the materialized memory. Only zero within the region boundaries to
-     * avoid clobbering adjacent data.
-     */
-    if (materialize_end > materialize_start)
-        memset((uint8_t *) g->host_base + materialize_start, 0,
-               materialize_end - materialize_start);
 
     /* The page-table helpers above already requested the matching TLBI; no
      * additional flush is needed here.
