@@ -774,6 +774,31 @@ bool elf_check_placement(const elf_info_t *info,
     return true;
 }
 
+/* Stage ELF segment reads through an anonymous stack buffer so page faults on
+ * the APFS-backed guest slab cannot nest inside pread().
+ */
+static bool elf_pread_exact(int fd, uint8_t *dst, uint64_t len, uint64_t off)
+{
+    uint8_t bounce[8192];
+    uint64_t done = 0;
+
+    while (done < len) {
+        size_t chunk = len - done > sizeof(bounce) ? sizeof(bounce)
+                                                   : (size_t) (len - done);
+        if (off > (uint64_t) INT64_MAX - done)
+            return false;
+        ssize_t n;
+        do {
+            n = pread(fd, bounce, chunk, (off_t) (off + done));
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0)
+            return false;
+        memcpy(dst + done, bounce, (size_t) n);
+        done += (uint64_t) n;
+    }
+    return true;
+}
+
 int elf_map_segments_fd(const elf_info_t *info,
                         int fd,
                         const char *display_path,
@@ -838,8 +863,8 @@ int elf_map_segments_fd(const elf_info_t *info,
         if (filesz == 0)
             continue;
 
-        if (pread(fd, (uint8_t *) guest_base + gpa, filesz,
-                  info->segments[i].offset) != (ssize_t) filesz) {
+        if (!elf_pread_exact(fd, (uint8_t *) guest_base + gpa, filesz,
+                             info->segments[i].offset)) {
             log_error("%s: short read for segment at 0x%llx (expected %llu)",
                       display_path, (unsigned long long) gpa,
                       (unsigned long long) filesz);

@@ -34,6 +34,7 @@
 #include "syscall/linux-wire.h"
 #include "syscall/fuse.h"
 #include "syscall/internal.h"
+#include "syscall/io.h"
 #include "syscall/mem.h"
 #include "syscall/sys.h"
 
@@ -1116,7 +1117,7 @@ static bool high_va_replaceable_gpa_base(guest_t *g,
 static int64_t pread_fill(int fd, uint8_t *dst, size_t len, off_t off)
 {
     while (len > 0) {
-        ssize_t nr = pread(fd, dst, len, off);
+        ssize_t nr = io_bounce_read(fd, dst, len, off, true);
         if (nr < 0) {
             if (errno == EINTR)
                 continue;
@@ -5762,7 +5763,7 @@ int64_t pwrite_all_at(int fd,
             len > (uint64_t) SSIZE_MAX ? (size_t) SSIZE_MAX : (size_t) len;
         ssize_t nw;
         do {
-            nw = pwrite(fd, src, chunk, (off_t) file_off);
+            nw = io_bounce_write(fd, src, chunk, (off_t) file_off, true);
         } while (nw < 0 && errno == EINTR);
         if (nw < 0)
             return linux_errno();
@@ -6194,29 +6195,8 @@ int mmap_fork_prepare_anon_shared_locked(guest_t *g,
         /* Seed the temp file with the parent's current bytes so the child sees
          * pre-fork content through the kernel page cache after re-installation.
          */
-        const uint8_t *src = (const uint8_t *) g->host_base + start;
-        uint64_t remain = len;
-        off_t off = (off_t) file_off;
-        bool seed_ok = true;
-        while (remain > 0) {
-            size_t chunk = remain > (uint64_t) SSIZE_MAX ? (size_t) SSIZE_MAX
-                                                         : (size_t) remain;
-            ssize_t nw = pwrite(fd, src, chunk, off);
-            if (nw < 0) {
-                if (errno == EINTR)
-                    continue;
-                seed_ok = false;
-                break;
-            }
-            if (nw == 0) {
-                seed_ok = false;
-                break;
-            }
-            src += nw;
-            off += nw;
-            remain -= (uint64_t) nw;
-        }
-        if (!seed_ok) {
+        if (pwrite_all_at(fd, (const uint8_t *) g->host_base + start, len,
+                          file_off) < 0) {
             log_warn("fork-prep: seed pwrite failed for anon-shared");
             close(fd);
             continue;

@@ -68,6 +68,7 @@ NATIVE_TESTS := tests/test-multi-vcpu.c tests/test-rwx.c \
                 tests/test-dynamic-array-host.c \
                 tests/test-string-builder-host.c \
                 tests/test-wakeup-pipe-host.c \
+                tests/test-io-bounce-host.c \
                 tests/test-stdio-nonblock-host.c \
                 tests/test-rlimit-unchanged-host.c \
                 tests/test-guest-env-host.c \
