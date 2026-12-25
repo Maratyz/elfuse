@@ -39,7 +39,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-linkat-symlink-fallback test-casefold-host \
         test-usb-sysfs-sysroot-caseexact \
         test-casefold-walk-host test-absock-names-host \
-        test-wakeup-pipe-host test-guest-env-host \
+        test-wakeup-pipe-host test-io-bounce-host test-guest-env-host \
         test-usb-desc-host test-usbdev-urb-host test-elf-headers-host \
         test-sysroot-name-unique \
         test-sysroot-name-relative \
@@ -277,7 +277,7 @@ CHECK_HOST_UNIT_BINS := $(addprefix $(BUILD_DIR)/, \
         test-rlimit-unchanged-host test-casefold-host \
         test-casefold-walk-host test-absock-names-host \
         test-dynamic-array-host test-string-builder-host \
-        test-wakeup-pipe-host test-guest-env-host \
+        test-wakeup-pipe-host test-io-bounce-host test-guest-env-host \
         test-usb-desc-host test-usbdev-urb-host test-elf-headers-host \
         test-gdbstub-host)
 
@@ -298,6 +298,7 @@ $(call run-host-unit,test-absock-names-host,absock derived-name unit test)
 $(call run-host-unit,test-dynamic-array-host,dynamic array unit test)
 $(call run-host-unit,test-string-builder-host,string builder unit test)
 $(call run-host-unit,test-wakeup-pipe-host,wakeup pipe concurrency unit test)
+$(call run-host-unit,test-io-bounce-host,bounce-buffered regular-file I/O unit test)
 $(call run-host-unit,test-stdio-nonblock-host,launcher stdio flags across a guest)
 $(call run-host-unit,test-rlimit-unchanged-host,host rlimits across a guest)
 $(call run-host-unit,test-guest-env-host,guest environment merge cross product)
@@ -2705,6 +2706,9 @@ test-elf-headers-host: $(BUILD_DIR)/test-elf-headers-host
 ## Run the wakeup pipe concurrency unit test natively on the host
 test-wakeup-pipe-host: $(BUILD_DIR)/test-wakeup-pipe-host
 	$(BUILD_DIR)/test-wakeup-pipe-host
+
+test-io-bounce-host: $(BUILD_DIR)/test-io-bounce-host
+	$(BUILD_DIR)/test-io-bounce-host
 
 ## Run the guest environment merge cross product
 test-guest-env-host: $(BUILD_DIR)/test-guest-env-host

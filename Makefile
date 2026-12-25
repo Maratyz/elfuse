@@ -300,6 +300,12 @@ $(BUILD_DIR)/test-wakeup-pipe-host: $(BUILD_DIR)/test-wakeup-pipe-host.o \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+## Build the bounce-buffered regular-file I/O host test (native macOS binary)
+$(BUILD_DIR)/test-io-bounce-host: $(BUILD_DIR)/test-io-bounce-host.o \
+		$(filter-out $(BUILD_DIR)/main.o,$(OBJS)) | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^ $(HVF_LDFLAGS)
+
 ## Build the case-exact path resolution host test (native macOS binary)
 # Links the resolver and the codec; the two process-state symbols the resolver
 # reads are stubbed in the test.
